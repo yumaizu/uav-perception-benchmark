@@ -189,6 +189,7 @@ def main(argv=None):
                 return
             reason = thermal_reason(obj)
             obj['receive_ns'] = now
+            obj['receive_wall_ns'] = int(time.time()*1e9)
             resource.write(json.dumps(obj) + '\n'); resource.flush()
             state.update(last=time.monotonic(), record=obj)
             if reason:
