@@ -4,18 +4,52 @@ import argparse
 import datetime as dt
 import json
 import pathlib
-import cv2
+import base64
+import zlib
 import numpy as np
 
 PATTERN = "0000-00-00 00:00:00.0000"
 HEIGHT, WIDTH = 90, 740
 RECORD_BYTES = HEIGHT * WIDTH // 8
 
+# Fixed FONT_HERSHEY_SIMPLEX templates generated with OpenCV 4.13.0,
+# scale 1.5, thickness 2, LINE_AA, threshold >128, baseline (30,60).
+# Packed base canvas followed by ten 90x30 glyphs. Validated against
+# the 2026-12-14 720p HEVC pilot (599 frames).
+_TEMPLATE_DATA = (
+    "eNrtWs1u4zYQHkJA2MMivOZgWK+Qow9G9Cr7CDn6YNgq8gD7QguUe+prsNgHKI86qGa/IWdE2ZtimzTZtoYmWEMi"
+    "v284HA7/Rku0yCKLLLLIIossssj/T0wksp6oxfNeyppA5Hp52RcMVRjRUDAzllIeSq1ICtSkntyJqJNSkzzZJPVc"
+    "mLIihREdY8ZQZSmlHXOtcsFIJxAHckUHahPAY3nmQsawGQUGDdB0TLk5ZQnFpphri1iUtCg5Jm9SUn0D9AXpRMqY"
+    "rDLDWOUpY6iylJJSz7XqUOtNbOHNPbXiWRpc34SH8syFe/Y1KQxuhX8H9m9lCcX1Q64VI2lNW9pRNKHxtgyhlJSR"
+    "RSFjIAKDyr6wqLLOlDiNlEDR9o1fo5VdxrM+ExxJQyhkDPtPYFBJO8awSmEpZYsi1IpyqdY2qFhYEVVjbUa1UGUJ"
+    "5cwsMp4eLX5XZOmRVsXwnsIt/7KgkDHcjMCIAm0YQzSxlLKhW64Vw7doJtIaje8cG1IsdHjayoiYsC2mCIw72/gd"
+    "d6ayhAJc5FqZh1ItbYgjZohJY21GtUyWVcrcrNcYbno1/P57hve0uYUPN3gKcFc2HH5e8VhQ9u4tY/CksANqVoxx"
+    "fmIp5ZEs14rhUq1tyAhWhGqszdggWmisLKGcmcXd3cJjcUfNl1DCjX93W/EQfh1jcsRmmD+g02vGOD+xlBLJPnkZ"
+    "OHZVrtY2ZAQrQjXWZmwQLf1YWUKZm/Uqw+/U8Ibe3HAOr2I4vdDwlFJURJvS6RnDSQ2nFxoOfakXRMMNvaHhWPHT"
+    "oIgOL//I8IsYd9CnAcsNhW9jnBeqEuP0nRh/xeQk1TJZ9naT8wWG/7eWw7+/jr/rBvSuO+d7bvkvP6uYXs8q98q6"
+    "ef6sUjtS2izhUWyUhrKZuY8FdlAfOi8sM5z1Xic+2YDT4VOkg/Nm6KQzX3DUs3I6RCFj+CxXYDY08ZAxo7LaXilj"
+    "23Ptq4+1Bz3WOi8sGP7ssVaVShty1J0hpoOywmxQLaOy2l4pc7OgHDwHgzvYpmddC8+32vqpYGiC3ZEZM6aZWB8n"
+    "ypFy7SKLLLLIIossssgii/w7SfJuyGdjzvfurefLht4LcHObXUv1EnuRe5i9zi7fenHkO57cpVgzX0D46qAH9a6/"
+    "No82JS3C3wpsuQ0YSff/Eaj5taebdb5eUslQF/Abvt5fm0PteBaiQxMuQpQzCz/lzEJO9VdXyOODPOZcQPaVK27j"
+    "W/IMd1GZ0tCmFLuUrixGLd91cb1F50xK3/jg0h0cxCF/zcpfr1qawo5zOOxDV12fXzEFNmuQN3nd2GLAoo1d/mjU"
+    "Qo0brm4ZvZkFHzzQkSYAqPNkfsfjZwAima+e3Cc8lsSog7u2ZYV14O5LasdhYI4p/ZZSekqchpj7lp59/Xhtcz5x"
+    "VmZAiAbMw5zK3Ui89TnVOq16vwTEFGeFghk5v+X8h+yVJUQvBHHk8C8nvQZ6mDZkuOVO3SJ+zjn7TwOtsmOjOdmA"
+    "P9/Ci3tag7nD+hAeQBlqUpjzt5pq5RXaw5tfOZ3WU4cNsL22jZ73BcxQixmKCRvOls9GNqDH6tZdTpbnONxI6D67"
+    "YemetKtxe4GXpj5cXYTyRn8cp7kfTdActXxF0FdOi4+cwE3zxG/JPXd8KtDD51+fVLmW/4vB0fA+mFWRJqWvR9Dp"
+    "hg+fp5zOdpiuexpM0A8D+WNL+aBj+HPPz5jKCN3oEHo4prOXzWCjGZLnVdilz9TEy6WCo3GFM9ZOBiyioVTmvYs/"
+    "rqt/AsCzMdg="
+)
+_pixels = np.unpackbits(np.frombuffer(zlib.decompress(base64.b64decode(_TEMPLATE_DATA)), np.uint8)).astype(bool)
+_BASE = _pixels[:HEIGHT*WIDTH].reshape(HEIGHT,WIDTH)
+_GLYPHS = _pixels[HEIGHT*WIDTH:].reshape(10,HEIGHT,30)
+_POSITIONS = (30,60,90,120,189,219,288,318,372,402,447,477,522,552,597,627,657,687)
+_DIGIT_INDICES = tuple(i for i,c in enumerate(PATTERN) if c=='0')
+
 def render(text):
-    image = np.zeros((HEIGHT, WIDTH), np.uint8)
-    cv2.putText(image, text, (30, 60), cv2.FONT_HERSHEY_SIMPLEX,
-                1.5, 255, 2, cv2.LINE_AA)
-    return image > 128
+    image = _BASE.copy()
+    for i,x in zip(_DIGIT_INDICES,_POSITIONS):
+        image[:,x:x+30] = _GLYPHS[int(text[i])]
+    return image
 
 class TimestampDecoder:
     def __init__(self):
@@ -103,7 +137,7 @@ def main():
             output.write(json.dumps(record)+'\n')
         if bits.read(1):
             raise ValueError('Extra timestamp records')
-    report = dict(outputs=len(rows), decoded=len(source), rejected=failed, nonmonotonic=nonmonotonic,
+    report = dict(template_version='opencv4.13-fixed-v1', outputs=len(rows), decoded=len(source), rejected=failed, nonmonotonic=nonmonotonic,
                   source_to_result_ms=stats(source), source_to_receipt_ms=stats(upstream),
                   sampled_local_ms=stats(local), timestamp_record_ms=stats(recording))
     (root/'timestamp_summary.json').write_text(json.dumps(report,indent=2))
