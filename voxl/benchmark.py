@@ -10,6 +10,8 @@ import subprocess
 import threading
 import time
 import hashlib
+import select
+import sys
 
 
 def thermal_reason(record, limit=80.0):
@@ -24,6 +26,23 @@ def thermal_reason(record, limit=80.0):
     if not all(-20 < t < 150 for t in temps) or max(temps) >= limit:
         return 'temperature outside bench limit: {:.1f} C'.format(max(temps))
     return None
+
+
+def temperatures(record):
+    return {
+        'cpu_max_c': max(float(c['temp_c']) for c in record['cpus']),
+        'gpu_c': float(record['gpu']['temp_c']),
+        'memory_c': float(record['memory']['temp_c']),
+    }
+
+
+def format_temperatures(values):
+    return 'CPU {:.1f} C | GPU {:.1f} C | RAM {:.1f} C'.format(
+        values['cpu_max_c'], values['gpu_c'], values['memory_c'])
+
+
+def comparable_temperatures(current, reference, tolerance=5.0):
+    return all(abs(current[k] - reference[k]) <= tolerance for k in reference)
 
 
 def stamp():
@@ -76,6 +95,11 @@ def main():
         p.error('Safe bench confirmation and valid durations required')
     if os.geteuid() != 0:
         p.error('Run as root on the VOXL')
+    if not sys.stdin.isatty():
+        p.error('Run interactively in a terminal for start confirmation')
+    print('Preparing {} benchmark: {} run(s), {} s warmup, {} s measurement, skip={}'.format(
+        args.mode, args.runs, args.warmup, args.duration, args.skip), flush=True)
+    print('Output: {}'.format(args.out), flush=True)
     root = pathlib.Path(args.out)
     root.mkdir(parents=True, exist_ok=False)
     conf = '/etc/modalai/voxl-tflite-server.conf'
@@ -98,9 +122,12 @@ def main():
     if tflite_running():
         raise SystemExit('Existing TFLite server detected; stop it manually before benchmark')
 
+    starts = []
+
     def run(index):
         out = root / ('run_%02d' % index)
         out.mkdir()
+        print('\nRun {}/{} | {}'.format(index, args.runs, args.mode), flush=True)
         readers = []
         files = []
         state = {'last': None, 'reason': None, 'record': None, 'measurement_start_ns': None, 'measurement_end_ns': None}
@@ -129,10 +156,69 @@ def main():
             for r in readers:
                 if r.proc.poll() is not None or r.error:
                     raise RuntimeError('Logger/server stopped: ' + str(r.path) + ' ' + str(r.error))
-        def monitored_sleep(seconds):
-            until = time.monotonic() + seconds
+        def monitored_sleep(seconds, phase):
+            begin = time.monotonic()
+            until = begin + seconds
+            next_report = begin
             while time.monotonic() < until:
-                check(); time.sleep(0.1)
+                check()
+                now = time.monotonic()
+                if now >= next_report:
+                    elapsed = min(seconds, int(now - begin))
+                    print('[{}/{}] {} {}/{} s ({:3.0f}%) | {} | CPU load {:.1f}% | GPU load {:.1f}%'.format(
+                        index, args.runs, phase, elapsed, seconds,
+                        100.0 * elapsed / seconds,
+                        format_temperatures(temperatures(state['record'])),
+                        state['record']['totals']['total_util_pct'],
+                        state['record']['gpu']['util_pct']), flush=True)
+                    next_report = now + 5
+                time.sleep(min(0.1, max(0, until - time.monotonic())))
+            check()
+
+        def confirm_start():
+            print('Keep fan running; aircraft disarmed and propellers removed.', flush=True)
+            print('Press Enter to start, or type q to abort. Temperatures update every 2 s.', flush=True)
+            if starts:
+                print('First run start:    ' + format_temperatures(starts[0]), flush=True)
+                print('Previous run start: ' + format_temperatures(starts[-1]), flush=True)
+                print('Aim for +/-5 C of the first run for each sensor. Type start to explicitly accept a temperature difference.', flush=True)
+            next_report = 0
+            while True:
+                check()
+                now = time.monotonic()
+                current = temperatures(state['record'])
+                safe_start = max(current.values()) < 70
+                comparable = not starts or comparable_temperatures(current, starts[0])
+                if now >= next_report:
+                    message = 'READY' if safe_start and comparable else (
+                        'COOL BELOW 70 C' if not safe_start else 'OUTSIDE +/-5 C TARGET')
+                    print('Current: {} | {}'.format(format_temperatures(current), message), flush=True)
+                    next_report = now + 2
+                ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+                if not ready:
+                    continue
+                line = sys.stdin.readline()
+                if not line or line.strip().lower() == 'q':
+                    raise KeyboardInterrupt('operator cancelled before start')
+                command = line.strip().lower()
+                check()
+                current = temperatures(state['record'])
+                if max(current.values()) >= 70:
+                    print('Start refused: all sensors must be below 70 C.', flush=True)
+                    continue
+                comparable = not starts or comparable_temperatures(current, starts[0])
+                if command not in ('', 'start'):
+                    print('Press Enter to start, or q to abort.', flush=True)
+                    continue
+                if not comparable and command != 'start':
+                    print('Outside temperature target. Continue cooling or type start to record an explicit deviation.', flush=True)
+                    continue
+                status['start_temperature_c'] = current
+                status['first_run_start_temperature_c'] = starts[0] if starts else current
+                status['previous_run_start_temperature_c'] = starts[-1] if starts else None
+                status['start_temperature_comparable'] = comparable
+                print('Starting run: ' + format_temperatures(current), flush=True)
+                return current
         def cam(pipe):
             dest = open(str(out / (pipe + '.jsonl')), 'w'); files.append(dest)
             def callback(line, now):
@@ -153,11 +239,11 @@ def main():
             while state['last'] is None and time.monotonic() < deadline:
                 time.sleep(.1)
             check()
-            initial = max([c['temp_c'] for c in state['record']['cpus']] + [state['record'][k]['temp_c'] for k in ('gpu','memory')])
-            if initial >= 70:
-                raise RuntimeError('Start below 70 C (all monitored sensors); cool down first')
+            initial = confirm_start()
+            check()
             timing = None
             if args.mode in ('onboard', 'validate'):
+                print('Starting TFLite server; waiting for output pipe...', flush=True)
                 timing = launch(['voxl-tflite-server', '-t', '-p', str(root / 'benchmark_config.json')], 'timing.log')
                 deadline = time.monotonic() + 30
                 while not os.path.isdir('/run/mpa/yolo_tflite'):
@@ -165,18 +251,25 @@ def main():
                     if time.monotonic() > deadline:
                         raise RuntimeError('No yolo_tflite pipe')
                     time.sleep(.2)
-                monitored_sleep(args.warmup)
+                monitored_sleep(args.warmup, 'Warmup')
                 cam('hires_timestamped'); cam('yolo_tflite')
                 if args.mode == 'validate':
                     cam('hires_color')
             else:
-                monitored_sleep(args.warmup)
+                monitored_sleep(args.warmup, 'Warmup')
+            print('Measurement started. Progress every 5 s; Ctrl+C aborts.', flush=True)
+            check()
+            status['measurement_start_temperature_c'] = temperatures(state['record'])
             status['timing_start_bytes'] = timing.path.stat().st_size if timing else None
             status['measurement_start_ns'] = stamp()
-            monitored_sleep(args.duration)
+            monitored_sleep(args.duration, 'Measurement')
             status['measurement_end_ns'] = stamp()
+            status['measurement_end_temperature_c'] = temperatures(state['record'])
             status['timing_end_bytes'] = timing.path.stat().st_size if timing else None
             status['status'] = 'complete'
+            starts.append(initial)
+            print('Run {}/{} complete | {}'.format(index, args.runs,
+                format_temperatures(status['measurement_end_temperature_c'])), flush=True)
         except BaseException as exc:
             status['reason'] = str(exc) or type(exc).__name__
             raise
@@ -193,9 +286,8 @@ def main():
         raise KeyboardInterrupt('termination requested')
     signal.signal(signal.SIGTERM, terminate)
     for i in range(1, args.runs + 1):
-        if i > 1:
-            input('Cool to a comparable starting temperature; press Enter to continue: ')
         run(i)
+    print('All repetitions complete. Results: {}'.format(root), flush=True)
 
 
 if __name__ == '__main__':
