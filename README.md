@@ -20,7 +20,7 @@ Use 30 s warmup, 300 s measurement, three independent runs per configuration. Us
 
 ## VOXL 2 (SDK 1.6.3, Python 3.6+)
 
-Copy the `voxl/` directory onto the aircraft. The runner uses only the Python standard library plus existing ModalAI tools and Linux `stdbuf`/`pgrep`. It checks for an existing TFLite process, copies the configuration (without changing the live file), records versions and model hash, and starts/stops only its own subprocesses. Run as root on the disarmed aircraft. Use a new output directory for each command.
+Copy the `voxl/` directory onto the aircraft. The runner uses only the Python standard library plus existing ModalAI tools and Linux `stdbuf`/`pgrep`. It checks for an existing TFLite process, copies the configuration (without changing the live file), records versions and model hash, and starts/stops only its own subprocesses. Run as root on the disarmed aircraft. Use a new output directory for each command. Run interactively in a terminal. Before every repetition, the runner displays live CPU (hottest core), GPU and memory temperatures every two seconds; press Enter when ready or q to abort. Subsequent runs show the first and previous start temperatures. The target is within ±5 °C of the first start for each sensor; type `start` to explicitly accept and record a deviation. The below-70 °C start requirement and all thermal guards still apply, including while waiting. During warmup and measurement the runner prints elapsed time, progress, temperatures and system CPU/GPU load every five seconds. `status.json` records pre-warmup start temperatures, comparability and measurement-start/end temperatures. Keep continuous external cooling.
 
 ```sh
 # First validate timestamps for 10 s, not a 5-minute test.
@@ -34,7 +34,7 @@ python3 voxl/benchmark.py onboard --out results/C1 --confirm-safe-bench
 python3 voxl/benchmark.py onboard --skip 0 --out results/C1_max --confirm-safe-bench
 ```
 
-The output pipe is expected to be `/run/mpa/yolo_tflite`, and input `hires_timestamped`. For C1 the input and output inspectors are active concurrently to match frame IDs; their overhead is part of the measurement configuration. Validation also subscribes to `hires_color`. All timestamps are logged with signed arithmetic; inspector `latency_ms` is deliberately ignored because it was corrupted in the pilot. The raw logs remain available. `status.json` marks a run complete or aborted and provides measurement window and timing-log byte offsets. Do not silently include aborted runs in publication summaries. The runner has not been tested on physical hardware.
+The output pipe is expected to be `/run/mpa/yolo_tflite`, and input `hires_timestamped`. For C1 the input and output inspectors are active concurrently to match frame IDs; their overhead is part of the measurement configuration. Validation also subscribes to `hires_color`. All timestamps are logged with signed arithmetic; inspector `latency_ms` is deliberately ignored because it was corrupted in the pilot. The raw logs remain available. `status.json` marks a run complete or aborted and provides measurement window and timing-log byte offsets. Do not silently include aborted runs in publication summaries. The original runner passed a short hardware validation; the interactive progress update still requires hardware testing.
 
 ## RTX workstation (Python 3.9+)
 
