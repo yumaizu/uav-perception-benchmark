@@ -17,4 +17,17 @@ class GuardTests(unittest.TestCase):
     def test_governor(self):
         a=sample(); a['flags']['cpu_governor']='auto'; self.assertIsNotNone(mod.thermal_reason(a))
 
+class TemperatureComparisonTests(unittest.TestCase):
+    def test_hottest_cpu(self):
+        a=sample(); a['cpus'].append({'temp_c':65})
+        self.assertEqual(mod.temperatures(a), {'cpu_max_c':65.,'gpu_c':60.,'memory_c':60.})
+    def test_target_boundary(self):
+        ref=mod.temperatures(sample(50))
+        self.assertTrue(mod.comparable_temperatures(mod.temperatures(sample(55)),ref))
+        self.assertFalse(mod.comparable_temperatures(mod.temperatures(sample(55.1)),ref))
+    def test_each_sensor_matters(self):
+        ref=mod.temperatures(sample(50))
+        now=ref.copy(); now['gpu_c']=44.9
+        self.assertFalse(mod.comparable_temperatures(now,ref))
+
 if __name__=='__main__': unittest.main()
