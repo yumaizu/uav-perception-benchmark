@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Python 3.6+: guarded stationary VOXL benchmark. No flight commands."""
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import hashlib
+
+
+def thermal_reason(record, limit=80.0):
+    flags = record['flags']
+    for flag in ('cpu_overheat_critical', 'cpu_overheat_warn', 'memory_leak_detected', 'cpu_overload'):
+        if flags.get(flag):
+            return flag
+    if flags.get('cpu_governor') != 'cool' or flags.get('automatic_pitmode_enabled') is not True or flags.get('pitmode_active') is not True:
+        return 'expected cool governor and active automatic pit mode'
+    temps = [float(c['temp_c']) for c in record['cpus']]
+    temps += [float(record[k]['temp_c']) for k in ('gpu', 'memory')]
+    if not all(-20 < t < 150 for t in temps) or max(temps) >= limit:
+        return 'temperature outside bench limit: {:.1f} C'.format(max(temps))
+    return None
+
+
+def stamp():
+    return int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9)
+
+
+class Reader:
+    def __init__(self, cmd, path, callback=None):
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1, start_new_session=True)
+        self.path = path
+        self.callback = callback
+        self.error = None
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        try:
+            with open(str(self.path), 'w') as f:
+                for line in self.proc.stdout:
+                    now = stamp()
+                    f.write(line)
+                    f.flush()
+                    if self.callback:
+                        self.callback(line, now)
+        except Exception as exc:
+            self.error = str(exc)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGINT)
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
+        self.thread.join(timeout=3)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('mode', choices=['baseline', 'onboard', 'validate', 'guard'])
+    p.add_argument('--out', required=True)
+    p.add_argument('--duration', type=int, default=300)
+    p.add_argument('--warmup', type=int, default=30)
+    p.add_argument('--runs', type=int, default=3)
+    p.add_argument('--skip', type=int, choices=[0, 5], default=5)
+    p.add_argument('--confirm-safe-bench', action='store_true', help='Confirm disarmed, propellers removed, external airflow, no flight script running')
+    args = p.parse_args()
+    if not args.confirm_safe_bench or min(args.duration, args.runs) < 1 or args.warmup < 0:
+        p.error('Safe bench confirmation and valid durations required')
+    if os.geteuid() != 0:
+        p.error('Run as root on the VOXL')
+    root = pathlib.Path(args.out)
+    root.mkdir(parents=True, exist_ok=False)
+    conf = '/etc/modalai/voxl-tflite-server.conf'
+    shutil.copyfile(conf, str(root / 'original_tflite_config.json'))
+    shutil.copyfile('/etc/modalai/voxl-cpu-monitor.conf', str(root / 'cpu_monitor_config.txt'))
+    config = json.load(open(conf))
+    config['skip_n_frames'] = args.skip
+    if config.get('output_pipe_prefix') != 'yolo' or config.get('input_pipe', '').rstrip('/').split('/')[-1] != 'hires_timestamped':
+        raise SystemExit('Expected hires_timestamped input and yolo output prefix; inspect config before running')
+    with open(str(root / 'benchmark_config.json'), 'w') as f:
+        json.dump(config, f, indent=2)
+    with open(str(root / 'model_sha256.txt'), 'w') as f, open(config['model'], 'rb') as model:
+        f.write(hashlib.sha256(model.read()).hexdigest() + '  ' + config['model'] + '\n')
+    for name, cmd in [('version', ['voxl-version']), ('services', ['voxl-inspect-services'])]:
+        with open(str(root / (name + '.txt')), 'w') as f:
+            subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
+    # Linux process comm is truncated to 15 characters; use exact executable basename via ps.
+    def tflite_running():
+        return subprocess.call(['pgrep', '-f', r'(^|/)voxl-tflite-server( |$)'], stdout=subprocess.DEVNULL) == 0
+    if tflite_running():
+        raise SystemExit('Existing TFLite server detected; stop it manually before benchmark')
+
+    def run(index):
+        out = root / ('run_%02d' % index)
+        out.mkdir()
+        readers = []
+        files = []
+        state = {'last': None, 'reason': None, 'record': None, 'measurement_start_ns': None, 'measurement_end_ns': None}
+        status = {'status': 'aborted'}
+        resource = open(str(out / 'resources.jsonl'), 'w'); files.append(resource)
+        def sample(line, now):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                return
+            reason = thermal_reason(obj)
+            obj['receive_ns'] = now
+            resource.write(json.dumps(obj) + '\n'); resource.flush()
+            state.update(last=time.monotonic(), record=obj)
+            if reason:
+                state['reason'] = reason
+        def launch(cmd, filename, callback=None):
+            r = Reader(['stdbuf', '-oL', '-eL'] + cmd, out / filename, callback)
+            readers.append(r)
+            return r
+        def check():
+            if state['reason']:
+                raise RuntimeError(state['reason'])
+            if state['last'] is None or time.monotonic() - state['last'] > 4:
+                raise RuntimeError('Thermal telemetry missing or stale')
+            for r in readers:
+                if r.proc.poll() is not None or r.error:
+                    raise RuntimeError('Logger/server stopped: ' + str(r.path) + ' ' + str(r.error))
+        def monitored_sleep(seconds):
+            until = time.monotonic() + seconds
+            while time.monotonic() < until:
+                check(); time.sleep(0.1)
+        def cam(pipe):
+            dest = open(str(out / (pipe + '.jsonl')), 'w'); files.append(dest)
+            def callback(line, now):
+                try:
+                    obj = json.loads(line)
+                    for frame in obj['data']:
+                        row = dict(frame)
+                        row['receive_ns'] = now
+                        # Never use inspector latency_ms or assume output timestamp is capture time.
+                        dest.write(json.dumps(row) + '\n')
+                    dest.flush()
+                except (ValueError, KeyError, TypeError):
+                    pass
+            return launch(['voxl-inspect-cam', '-j', pipe], pipe + '.raw.log', callback)
+        try:
+            launch(['voxl-inspect-cpu', '-j'], 'resources.raw.log', sample)
+            deadline = time.monotonic() + 4
+            while state['last'] is None and time.monotonic() < deadline:
+                time.sleep(.1)
+            check()
+            initial = max([c['temp_c'] for c in state['record']['cpus']] + [state['record'][k]['temp_c'] for k in ('gpu','memory')])
+            if initial >= 70:
+                raise RuntimeError('Start below 70 C (all monitored sensors); cool down first')
+            timing = None
+            if args.mode in ('onboard', 'validate'):
+                timing = launch(['voxl-tflite-server', '-t', '-p', str(root / 'benchmark_config.json')], 'timing.log')
+                deadline = time.monotonic() + 30
+                while not os.path.isdir('/run/mpa/yolo_tflite'):
+                    check()
+                    if time.monotonic() > deadline:
+                        raise RuntimeError('No yolo_tflite pipe')
+                    time.sleep(.2)
+                monitored_sleep(args.warmup)
+                cam('hires_timestamped'); cam('yolo_tflite')
+                if args.mode == 'validate':
+                    cam('hires_color')
+            else:
+                monitored_sleep(args.warmup)
+            status['timing_start_bytes'] = timing.path.stat().st_size if timing else None
+            status['measurement_start_ns'] = stamp()
+            monitored_sleep(args.duration)
+            status['measurement_end_ns'] = stamp()
+            status['timing_end_bytes'] = timing.path.stat().st_size if timing else None
+            status['status'] = 'complete'
+        except BaseException as exc:
+            status['reason'] = str(exc) or type(exc).__name__
+            raise
+        finally:
+            # Stop inference immediately; never send flight commands or change governors.
+            for r in sorted(readers, key=lambda r: 0 if r.path.name == 'timing.log' else 1):
+                r.stop()
+            for f in files:
+                f.close()
+            with open(str(out / 'status.json'), 'w') as f:
+                json.dump(status, f, indent=2)
+            print(json.dumps(status), flush=True)
+    def terminate(signum, frame):
+        raise KeyboardInterrupt('termination requested')
+    signal.signal(signal.SIGTERM, terminate)
+    for i in range(1, args.runs + 1):
+        if i > 1:
+            input('Cool to a comparable starting temperature; press Enter to continue: ')
+        run(i)
+
+
+if __name__ == '__main__':
+    main()
