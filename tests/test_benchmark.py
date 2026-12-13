@@ -30,4 +30,36 @@ class TemperatureComparisonTests(unittest.TestCase):
         now=ref.copy(); now['gpu_c']=44.9
         self.assertFalse(mod.comparable_temperatures(now,ref))
 
+class CooldownGateTests(unittest.TestCase):
+    def test_wait_for_stability(self):
+        ref=mod.temperatures(sample(39))
+        gate=mod.CooldownGate(ref, 5, 10)
+        self.assertFalse(gate.update(ref, 0))
+        self.assertFalse(gate.update(ref, 9))
+        self.assertTrue(gate.update(ref, 10))
+    def test_reset_when_outside_target(self):
+        ref=mod.temperatures(sample(39))
+        gate=mod.CooldownGate(ref, 5, 10)
+        self.assertFalse(gate.update(ref, 0))
+        self.assertFalse(gate.update(mod.temperatures(sample(45)), 9))
+        self.assertFalse(gate.update(ref, 10))
+        self.assertFalse(gate.update(ref, 19))
+        self.assertTrue(gate.update(ref, 20))
+    def test_initial_reference_requires_stability(self):
+        gate=mod.CooldownGate(None, 5, 10)
+        self.assertFalse(gate.update(mod.temperatures(sample(39)), 0))
+        self.assertFalse(gate.update(mod.temperatures(sample(46)), 5))
+        self.assertFalse(gate.update(mod.temperatures(sample(46)), 6))
+        self.assertTrue(gate.update(mod.temperatures(sample(46)), 16))
+    def test_hot_start_never_allowed(self):
+        gate=mod.CooldownGate(None, 5, 10)
+        self.assertFalse(gate.update(mod.temperatures(sample(70)), 0))
+        self.assertFalse(gate.update(mod.temperatures(sample(70)), 30))
+    def test_all_sensors_must_match(self):
+        ref=mod.temperatures(sample(39))
+        gate=mod.CooldownGate(ref, 5, 10)
+        current=ref.copy(); current['gpu_c']=45
+        self.assertFalse(gate.update(current, 0))
+        self.assertFalse(gate.update(current, 20))
+
 if __name__=='__main__': unittest.main()
