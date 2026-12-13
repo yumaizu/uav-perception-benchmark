@@ -20,7 +20,7 @@ Use 30 s warmup, 300 s measurement, three independent runs per configuration. Us
 
 ## VOXL 2 (SDK 1.6.3, Python 3.6+)
 
-Copy the `voxl/` directory onto the aircraft. The runner uses only the Python standard library plus existing ModalAI tools and Linux `stdbuf`/`pgrep`. It checks for an existing TFLite process, copies the configuration (without changing the live file), records versions and model hash, and starts/stops only its own subprocesses. Run as root on the disarmed aircraft. Use a new output directory for each command. Run interactively in a terminal. Before every repetition, the runner displays live CPU (hottest core), GPU and memory temperatures every two seconds; press Enter when ready or q to abort. Subsequent runs show the first and previous start temperatures. The target is within ±5 °C of the first start for each sensor; type `start` to explicitly accept and record a deviation. The below-70 °C start requirement and all thermal guards still apply, including while waiting. During warmup and measurement the runner prints elapsed time, progress, temperatures and system CPU/GPU load every five seconds. `status.json` records pre-warmup start temperatures, comparability and measurement-start/end temperatures. Keep continuous external cooling.
+Copy the `voxl/` directory onto the aircraft. The runner uses only the Python standard library plus existing ModalAI tools and Linux `stdbuf`/`pgrep`. It checks for an existing TFLite process, copies the configuration (without changing the live file), records versions and model hash, and starts/stops only its own subprocesses. Run as root on the disarmed aircraft. Use a new output directory for each command. The default mode is interactive in a terminal; use `--auto-start` for hands-free starts while remaining near the aircraft. Before every repetition, the runner displays live CPU (hottest core), GPU and memory temperatures every two seconds; press Enter when ready or q to abort. Subsequent runs show the first and previous start temperatures. The target is within ±5 °C of the first start for each sensor; type `start` to explicitly accept and record a deviation. The below-70 °C start requirement and all thermal guards still apply, including while waiting. During warmup and measurement the runner prints elapsed time, progress, temperatures and system CPU/GPU load every five seconds. `status.json` records pre-warmup start temperatures, comparability and measurement-start/end temperatures. Keep continuous external cooling.
 
 ```sh
 # First validate timestamps for 10 s, not a 5-minute test.
@@ -33,6 +33,25 @@ python3 voxl/benchmark.py onboard --out results/C1 --confirm-safe-bench
 # Optional unrestricted sampling; not required for the paper.
 python3 voxl/benchmark.py onboard --skip 0 --out results/C1_max --confirm-safe-bench
 ```
+
+### Automatic repetitions and complete onboard suite
+
+Keep the fan on throughout, including cooldown. Remain nearby with the aircraft disarmed and propellers removed; automation eliminates repeated keyboard input, not the requirement to supervise the bench. Do not leave it running overnight or unattended. Stop immediately if cooling fails or the aircraft shows any sign of overheating.
+
+```sh
+# Auto-start a single configuration and all its repetitions:
+python3 voxl/benchmark.py onboard --out results/C1_auto_$(date +%Y%m%d_%H%M%S) --auto-start --confirm-safe-bench
+
+# Short smoke test of all three configurations (not publication data):
+python3 voxl/run_suite.py --out results/suite_pilot_$(date +%Y%m%d_%H%M%S) --duration 10 --warmup 10 --runs 1 --confirm-safe-bench
+
+# Full sequential suite, C0 -> C1 (skip=5) -> C1-Max (skip=0):
+python3 voxl/run_suite.py --out results/suite_$(date +%Y%m%d_%H%M%S) --confirm-safe-bench
+```
+
+The suite runs three repetitions per configuration by default, with 30 s warmup and 300 s measurement each (49.5 minutes of warmup and measurement, plus setup/cooldown). It creates one `temperature_reference.json` using the first accepted C0 pre-warmup temperature sample (hottest CPU core, GPU and memory sensor). Every subsequent start must stay within ±5 °C of **each** reference sensor for at least 10 seconds of fresh telemetry, and all sensors must remain below 70 °C at start. The first start also requires a stable window. No operator override is accepted in automatic mode. The 80 °C abort threshold and other thermal/telemetry guards remain in force during waiting, warmup and recording. If matching takes longer than 900 seconds, or a repetition fails, the entire suite stops. These are conservative experimental controls rather than manufacturer ratings. C1-Max is a higher-load diagnostic; do the short supervised suite first.
+
+Options: `--temperature-tolerance 3` for tighter matching, `--stable-seconds 15` for longer stabilization, and `--cooldown-timeout 1200` for a longer bounded wait. Each individual configuration retains its run-level `status.json`; the top-level `suite_status.json` tracks completed configurations and the shared reference. Starting temperature is matched before warmup, not forced equal during measurement; record actual measurement-start/end temperatures and frequency/temperature trajectories. Progress and live temperatures are printed every five seconds. Ctrl+C cancels the suite and invokes the runner's normal cleanup. Existing interactive commands continue to work. The automatic mode and suite require a hardware smoke test before the full experiment.
 
 The output pipe is expected to be `/run/mpa/yolo_tflite`, and input `hires_timestamped`. For C1 the input and output inspectors are active concurrently to match frame IDs; their overhead is part of the measurement configuration. Validation also subscribes to `hires_color`. All timestamps are logged with signed arithmetic; inspector `latency_ms` is deliberately ignored because it was corrupted in the pilot. The raw logs remain available. `status.json` marks a run complete or aborted and provides measurement window and timing-log byte offsets. Do not silently include aborted runs in publication summaries. The original runner passed a short hardware validation; the interactive progress update still requires hardware testing.
 
