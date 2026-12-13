@@ -45,6 +45,44 @@ def comparable_temperatures(current, reference, tolerance=5.0):
     return all(abs(current[k] - reference[k]) <= tolerance for k in reference)
 
 
+class CooldownGate:
+    """Require a sustained temperature match using fresh telemetry samples."""
+    def __init__(self, reference=None, tolerance=5.0, hold_seconds=10):
+        self.reference = reference
+        self.tolerance = tolerance
+        self.hold_seconds = hold_seconds
+        self.candidate = None
+        self.since = None
+
+    def update(self, current, sample_time):
+        if max(current.values()) >= 70:
+            self.candidate = self.since = None
+            return False
+        if self.reference is None and self.candidate is None:
+            self.candidate = dict(current)
+        target = self.reference if self.reference is not None else self.candidate
+        if not comparable_temperatures(current, target, self.tolerance):
+            self.candidate = self.since = None
+            return False
+        if self.since is None:
+            self.since = sample_time
+        return sample_time - self.since >= self.hold_seconds
+
+
+def load_reference(path):
+    if path is None or not path.exists():
+        return None
+    with path.open() as f:
+        values = json.load(f)
+    keys = {'cpu_max_c', 'gpu_c', 'memory_c'}
+    if not isinstance(values, dict) or set(values) != keys:
+        raise ValueError('Invalid temperature reference file')
+    values = {k: float(v) for k, v in values.items()}
+    if not all(-20 < v < 70 for v in values.values()):
+        raise ValueError('Temperature reference must be finite and below 70 C')
+    return values
+
+
 def stamp():
     return int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9)
 
@@ -81,7 +119,7 @@ class Reader:
         self.thread.join(timeout=3)
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('mode', choices=['baseline', 'onboard', 'validate', 'guard'])
     p.add_argument('--out', required=True)
@@ -90,12 +128,21 @@ def main():
     p.add_argument('--runs', type=int, default=3)
     p.add_argument('--skip', type=int, choices=[0, 5], default=5)
     p.add_argument('--confirm-safe-bench', action='store_true', help='Confirm disarmed, propellers removed, external airflow, no flight script running')
-    args = p.parse_args()
+    p.add_argument('--auto-start', action='store_true', help='Start all repetitions automatically after temperature stabilization; supervise the bench')
+    p.add_argument('--temperature-reference', type=pathlib.Path, help='Shared JSON temperature reference; created from the first accepted start if absent')
+    p.add_argument('--cooldown-timeout', type=int, default=900, help='Maximum seconds to wait before aborting an automatic start')
+    p.add_argument('--stable-seconds', type=int, default=10, help='Seconds of consecutive matching fresh temperature samples')
+    p.add_argument('--temperature-tolerance', type=float, default=5.0, help='Maximum absolute difference in C for each sensor (up to 5)')
+    args = p.parse_args(argv)
     if not args.confirm_safe_bench or min(args.duration, args.runs) < 1 or args.warmup < 0:
         p.error('Safe bench confirmation and valid durations required')
     if os.geteuid() != 0:
         p.error('Run as root on the VOXL')
-    if not sys.stdin.isatty():
+    if not 0 < args.temperature_tolerance <= 5 or not 1 <= args.stable_seconds < args.cooldown_timeout:
+        p.error('Require 0 < temperature tolerance <= 5 C and 1 <= stable seconds < cooldown timeout')
+    if args.temperature_reference is not None and not args.auto_start:
+        p.error('--temperature-reference requires --auto-start')
+    if not args.auto_start and not sys.stdin.isatty():
         p.error('Run interactively in a terminal for start confirmation')
     print('Preparing {} benchmark: {} run(s), {} s warmup, {} s measurement, skip={}'.format(
         args.mode, args.runs, args.warmup, args.duration, args.skip), flush=True)
@@ -123,6 +170,8 @@ def main():
         raise SystemExit('Existing TFLite server detected; stop it manually before benchmark')
 
     starts = []
+    reference_path = args.temperature_reference or (root / 'temperature_reference.json')
+    reference = load_reference(reference_path) if args.auto_start else None
 
     def run(index):
         out = root / ('run_%02d' % index)
@@ -174,6 +223,54 @@ def main():
                     next_report = now + 5
                 time.sleep(min(0.1, max(0, until - time.monotonic())))
             check()
+
+        def automatic_start():
+            nonlocal reference
+            print('Automatic start: keep external airflow on and supervise the disarmed aircraft.', flush=True)
+            if reference is not None:
+                print('Shared temperature reference: ' + format_temperatures(reference), flush=True)
+            else:
+                print('First accepted start will establish the shared reference.', flush=True)
+            gate = CooldownGate(reference, args.temperature_tolerance, args.stable_seconds)
+            deadline = time.monotonic() + args.cooldown_timeout
+            next_report = 0
+            last_sample = None
+            while True:
+                check()
+                now = time.monotonic()
+                if now >= deadline:
+                    raise RuntimeError('Automatic cooldown timeout: temperature target not reached')
+                record = state['record']
+                current = temperatures(record)
+                sample_time = record['receive_ns'] / 1e9
+                if sample_time != last_sample:
+                    last_sample = sample_time
+                    if gate.update(current, sample_time):
+                        check()
+                        if reference is None:
+                            # Exclusive creation prevents silently replacing a suite reference.
+                            with reference_path.open('x') as f:
+                                json.dump(current, f, indent=2)
+                            reference = dict(current)
+                        status['start_temperature_c'] = current
+                        status['first_run_start_temperature_c'] = starts[0] if starts else current
+                        status['previous_run_start_temperature_c'] = starts[-1] if starts else None
+                        status['shared_temperature_reference_c'] = reference
+                        status['start_temperature_comparable'] = comparable_temperatures(current, reference, args.temperature_tolerance)
+                        status['temperature_tolerance_c'] = args.temperature_tolerance
+                        status['stable_seconds'] = args.stable_seconds
+                        print('Auto-start: ' + format_temperatures(current), flush=True)
+                        return current
+                if now >= next_report:
+                    target = reference if reference is not None else gate.candidate
+                    hold = max(0, sample_time - gate.since) if gate.since is not None else 0
+                    print('Cooldown | {} | target {} | stable {:.0f}/{} s | timeout in {:.0f} s'.format(
+                        format_temperatures(current),
+                        format_temperatures(target) if target is not None else 'below 70 C',
+                        min(hold, args.stable_seconds), args.stable_seconds,
+                        max(0, deadline - now)), flush=True)
+                    next_report = now + 5
+                time.sleep(.2)
 
         def confirm_start():
             print('Keep fan running; aircraft disarmed and propellers removed.', flush=True)
@@ -239,8 +336,10 @@ def main():
             while state['last'] is None and time.monotonic() < deadline:
                 time.sleep(.1)
             check()
-            initial = confirm_start()
+            initial = automatic_start() if args.auto_start else confirm_start()
             check()
+            if tflite_running():
+                raise RuntimeError('Unexpected existing TFLite process before repetition')
             timing = None
             if args.mode in ('onboard', 'validate'):
                 print('Starting TFLite server; waiting for output pipe...', flush=True)
