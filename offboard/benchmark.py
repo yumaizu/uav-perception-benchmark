@@ -27,13 +27,16 @@ def main():
     p.add_argument('--device', type=int, default=0)
     p.add_argument('--half', action='store_true')
     p.add_argument('--skip', type=int, default=0)
-    p.add_argument('--conf', type=float, default=.6)
+    p.add_argument('--conf', type=float, default=.25, help='Model prediction confidence threshold')
+    p.add_argument('--person-conf', type=float, default=.6, help='Separate person decision threshold')
     p.add_argument('--timestamp-sample-every', type=int, default=0,
                    help='Diagnostic only: save the bottom quarter of every Nth measured output frame as a PNG (0 disables)')
     p.add_argument('--confirm-safe-bench', action='store_true')
     a = p.parse_args()
     if not a.confirm_safe_bench or a.duration <= 0 or a.warmup < 0 or a.skip < 0 or a.timestamp_sample_every < 0:
         p.error('Confirm safe disarmed bench with external cooling and valid durations')
+    if not 0 <= a.conf <= a.person_conf <= 1:
+        p.error('Require 0 <= --conf <= --person-conf <= 1')
     if not pathlib.Path(a.model).is_file():
         p.error('Provide existing local model weights')
     if not torch.cuda.is_available():
@@ -57,6 +60,12 @@ def main():
     if not cap.isOpened():
         raise RuntimeError('Cannot open source')
     model = YOLO(a.model)
+    predict_kwargs = dict(imgsz=a.imgsz, conf=a.conf, device=a.device, rect=True,
+                          iou=.7, max_det=300, augment=False, verbose=False)
+    # Do not pass half=False: newer Ultralytics warns on every invocation.
+    # Preserve the legacy optional FP16 flag, but primary runs use default FP32.
+    if a.half:
+        predict_kwargs['half'] = True
     def capture():
         seq = 0
         try:
@@ -131,12 +140,14 @@ def main():
                 seq, received, received_wall, frame = item; last = seq
                 torch.cuda.synchronize(a.device)
                 start = time.monotonic_ns()
-                result = model.predict(frame, imgsz=a.imgsz, conf=a.conf, device=a.device, half=a.half, verbose=False)[0]
+                result = model.predict(frame, **predict_kwargs)[0]
                 torch.cuda.synchronize(a.device)
                 finish = time.monotonic_ns()
                 finish_wall = time.time_ns()
                 classes = result.boxes.cls.detach().cpu().tolist() if result.boxes is not None else []
-                person = any(result.names[int(c)] == 'person' for c in classes)
+                confidences = result.boxes.conf.detach().cpu().tolist() if result.boxes is not None else []
+                person = any(result.names[int(c)] == 'person' and conf >= a.person_conf
+                             for c, conf in zip(classes, confidences))
                 if start >= status['measurement_start_ns'] and finish <= int(end*1e9):
                     count += 1
                     row = {'frame_id':seq,'receive_ns':received,'receive_wall_ns':received_wall,
